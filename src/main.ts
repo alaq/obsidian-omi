@@ -811,6 +811,9 @@ export default class OmiConversationsPlugin extends Plugin {
 			this.updateSyncProgress('conversations', 'Updating index...', 95);
 			await this.generateMasterIndex();
 
+			// Update daily notes with links to Omi conversations
+			await this.updateDailyNotes(allWrittenDates);
+
 			await this.saveSettings();
 
 			// Log to sync history
@@ -1098,14 +1101,31 @@ export default class OmiConversationsPlugin extends Plugin {
 
 	// Format date string according to daily notes format setting
 	private formatDateForDailyNote(dateStr: string): string {
+		return this.formatDateTokens(dateStr, this.settings.dailyNotesFormat);
+	}
+
+	private formatDateTokens(dateStr: string, format: string): string {
 		const [year, month, day] = dateStr.split('-');
-		// Simple format replacement - supports common patterns
-		return this.settings.dailyNotesFormat
-			.replace('YYYY', year)
-			.replace('MM', month)
-			.replace('DD', day)
-			.replace('M', String(parseInt(month)))
-			.replace('D', String(parseInt(day)));
+		const shortMonth = String(parseInt(month, 10));
+		const shortDay = String(parseInt(day, 10));
+
+		return format
+			.replace(/YYYY/g, year)
+			.replace(/DD/g, day)
+			.replace(/MM/g, month)
+			.replace(/D/g, shortDay)
+			.replace(/M/g, shortMonth);
+	}
+
+	private getDailyNotePathForDate(dateStr: string): string {
+		const dailyNoteFilename = this.formatDateForDailyNote(dateStr);
+		const dailyNotesFolder = this.settings.dailyNotesFolder
+			? this.formatDateTokens(dateStr, this.settings.dailyNotesFolder)
+			: '';
+
+		return dailyNotesFolder
+			? normalizePath(`${dailyNotesFolder}/${dailyNoteFilename}.md`)
+			: normalizePath(`${dailyNoteFilename}.md`);
 	}
 
 	// Update daily notes with links to Omi conversations
@@ -1115,11 +1135,7 @@ export default class OmiConversationsPlugin extends Plugin {
 		}
 
 		for (const dateStr of dates) {
-			const dailyNoteFilename = this.formatDateForDailyNote(dateStr);
-			const dailyNotePath = this.settings.dailyNotesFolder
-				? normalizePath(`${this.settings.dailyNotesFolder}/${dailyNoteFilename}.md`)
-				: normalizePath(`${dailyNoteFilename}.md`);
-
+			const dailyNotePath = this.getDailyNotePathForDate(dateStr);
 			const existingFile = this.app.vault.getFileByPath(dailyNotePath);
 			if (!existingFile) {
 				// Daily note doesn't exist for this date - skip

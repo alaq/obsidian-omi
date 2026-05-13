@@ -247,7 +247,7 @@ export class OmiConversationsSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('Daily notes folder')
-			.setDesc('Path to your daily notes folder (leave empty for vault root)')
+			.setDesc('Path to your daily notes folder (leave empty for vault root). Supports date tokens like YYYY and MM.')
 			.addText(text => text
 				.setPlaceholder('Daily Notes')
 				.setValue(this.plugin.settings.dailyNotesFolder)
