@@ -342,7 +342,7 @@ export default class OmiConversationsPlugin extends Plugin {
 			const onBatch = async (batch: Conversation[]) => {
 				// Group batch by date
 				const batchByDate = new Map<string, Conversation[]>();
-				for (const conv of batch) {
+				for (const conv of this.deduplicateConversations(batch)) {
 					const localDate = new Date(conv.created_at);
 					const dateStr = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, '0')}-${String(localDate.getDate()).padStart(2, '0')}`;
 					if (!batchByDate.has(dateStr)) {
@@ -406,6 +406,7 @@ export default class OmiConversationsPlugin extends Plugin {
 					if (this.settings.includeTranscript) {
 						await this.createTranscriptFile(dateFolderPath, allDateConversations);
 					}
+					await this.createConversationFiles(dateFolderPath, dateStr, allDateConversations);
 
 					writtenDates.add(dateStr);
 
@@ -452,6 +453,7 @@ export default class OmiConversationsPlugin extends Plugin {
 					isCancelled,
 					onBatch
 				);
+				allConversations = this.deduplicateConversations(allConversations);
 				newConversations = allConversations;
 				apiCalls = Math.ceil((allConversations.length || 1) / 100);
 			} else {
@@ -465,7 +467,7 @@ export default class OmiConversationsPlugin extends Plugin {
 					isCancelled,
 					onBatch
 				);
-				newConversations = result.conversations;
+				newConversations = this.deduplicateConversations(result.conversations);
 				allConversations = [...newConversations];
 				apiCalls = result.apiCalls;
 			}
@@ -576,6 +578,7 @@ export default class OmiConversationsPlugin extends Plugin {
 				if (this.settings.includeTranscript) {
 					await this.createTranscriptFile(dateFolderPath, allDateConversations);
 				}
+				await this.createConversationFiles(dateFolderPath, dateStr, allDateConversations);
 			}
 
 			// Update adjacent days' navigation links (they now have new prev/next)
@@ -712,11 +715,12 @@ export default class OmiConversationsPlugin extends Plugin {
 			const fetchEndDate = this.getNextDateString(requestedEndDate);
 
 			// Fetch conversations for the date range
-			const conversations = await this.api.getConversationsForDateRange(
+			const fetchedConversations = await this.api.getConversationsForDateRange(
 				startDateStr,
 				fetchEndDate,
 				(step, progress) => this.updateSyncProgress('conversations', step, progress)
 			);
+			const conversations = this.deduplicateConversations(fetchedConversations);
 
 			if (conversations.length === 0) {
 				// Log empty resync to activity log
@@ -808,6 +812,7 @@ export default class OmiConversationsPlugin extends Plugin {
 				if (this.settings.includeTranscript) {
 					await this.createTranscriptFile(dateFolderPath, sortedDateConversations);
 				}
+				await this.createConversationFiles(dateFolderPath, dateStr, sortedDateConversations);
 
 				allWrittenDates.push(dateStr);
 
@@ -906,6 +911,37 @@ export default class OmiConversationsPlugin extends Plugin {
 		return `${basePath}/${year}/${month}/${day}`;
 	}
 
+	private getConversationFolderPath(dateFolderPath: string): string {
+		return `${dateFolderPath}/conversations`;
+	}
+
+	private getConversationNoteFilePath(dateFolderPath: string, conversation: Conversation): string {
+		const timestamp = this.formatTimestampForFilename(conversation.started_at || conversation.created_at);
+		const title = this.slugifyForFilename(conversation.structured?.title || 'untitled').slice(0, 80).replace(/-+$/, '') || 'untitled';
+		const id = this.slugifyForFilename(conversation.id).slice(0, 64).replace(/-+$/, '') || 'unknown';
+		return normalizePath(`${this.getConversationFolderPath(dateFolderPath)}/${timestamp}__${title}__${id}.md`);
+	}
+
+	private getConversationNoteLink(dateFolderPath: string, conversation: Conversation, label = 'Note'): string {
+		const notePath = this.getConversationNoteFilePath(dateFolderPath, conversation).replace(/\.md$/, '');
+		return `[[${notePath}|${label}]]`;
+	}
+
+	private formatTimestampForFilename(timestamp: string): string {
+		const date = new Date(timestamp);
+		if (Number.isNaN(date.getTime())) {
+			return this.slugifyForFilename(timestamp).slice(0, 32) || 'unknown-time';
+		}
+		return date.toISOString().replace(/\.\d{3}Z$/, 'Z').replace(/:/g, '-');
+	}
+
+	private slugifyForFilename(value: string): string {
+		return value
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, '-')
+			.replace(/^-+|-+$/g, '');
+	}
+
 	private getLocalDateString(timestamp: string): string {
 		const localDate = new Date(timestamp);
 		return `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, '0')}-${String(localDate.getDate()).padStart(2, '0')}`;
@@ -922,6 +958,19 @@ export default class OmiConversationsPlugin extends Plugin {
 			new Date(b.started_at || b.created_at).getTime() -
 			new Date(a.started_at || a.created_at).getTime()
 		);
+	}
+
+	private deduplicateConversations(conversations: Conversation[]): Conversation[] {
+		const seen = new Set<string>();
+		const uniqueConversations: Conversation[] = [];
+		for (const conversation of conversations) {
+			if (seen.has(conversation.id)) {
+				continue;
+			}
+			seen.add(conversation.id);
+			uniqueConversations.push(conversation);
+		}
+		return uniqueConversations;
 	}
 
 	private conversationFromMetadata(meta: SyncedConversationMeta): Conversation {
@@ -1071,8 +1120,9 @@ export default class OmiConversationsPlugin extends Plugin {
 			content.push(`### ${emoji} ${this.capitalizeFirst(category)} (${convs.length})`);
 			// Show first 10
 			for (const conv of convs.slice(0, 10)) {
-				const convPath = this.getDateFolderPath(folderPath, conv.date);
-				content.push(`- [[${convPath}/${conv.date}|${conv.date}]] - ${conv.emoji} ${conv.title}`);
+				const dateFolderPath = this.getDateFolderPath(folderPath, conv.date);
+				const convPath = this.getConversationNoteFilePath(dateFolderPath, this.conversationFromMetadata(conv)).replace(/\.md$/, '');
+				content.push(`- [[${convPath}|${conv.date} ${conv.time}]] - ${conv.emoji} ${conv.title}`);
 			}
 			if (convs.length > 10) {
 				content.push(`- *...and ${convs.length - 10} more*`);
@@ -1092,8 +1142,9 @@ export default class OmiConversationsPlugin extends Plugin {
 			for (const [location, convs] of topLocations) {
 				content.push(`### 📍 ${location} (${convs.length})`);
 				for (const conv of convs.slice(0, 5)) {
-					const convPath = this.getDateFolderPath(folderPath, conv.date);
-					content.push(`- [[${convPath}/${conv.date}|${conv.date}]] - ${conv.emoji} ${conv.title}`);
+					const dateFolderPath = this.getDateFolderPath(folderPath, conv.date);
+					const convPath = this.getConversationNoteFilePath(dateFolderPath, this.conversationFromMetadata(conv)).replace(/\.md$/, '');
+					content.push(`- [[${convPath}|${conv.date} ${conv.time}]] - ${conv.emoji} ${conv.title}`);
 				}
 				if (convs.length > 5) {
 					content.push(`- *...and ${convs.length - 5} more*`);
@@ -1108,8 +1159,9 @@ export default class OmiConversationsPlugin extends Plugin {
 		for (const [monthKey, convs] of Object.entries(byMonth)) {
 			content.push(`### ${monthKey}`);
 			for (const conv of convs) {
-				const convPath = this.getDateFolderPath(folderPath, conv.date);
-				content.push(`- [[${convPath}/${conv.date}|${conv.date} ${conv.time}]] - ${conv.emoji} ${conv.title}`);
+				const dateFolderPath = this.getDateFolderPath(folderPath, conv.date);
+				const convPath = this.getConversationNoteFilePath(dateFolderPath, this.conversationFromMetadata(conv)).replace(/\.md$/, '');
+				content.push(`- [[${convPath}|${conv.date} ${conv.time}]] - ${conv.emoji} ${conv.title}`);
 			}
 			content.push('');
 		}
@@ -1174,16 +1226,33 @@ export default class OmiConversationsPlugin extends Plugin {
 		return str.charAt(0).toUpperCase() + str.slice(1);
 	}
 
+	private formatDatePattern(pattern: string, dateStr: string): string {
+		const [year, month, day] = dateStr.split('-');
+		return pattern
+			.replace(/YYYY/g, year)
+			.replace(/MM/g, month)
+			.replace(/DD/g, day)
+			.replace(/\bM\b/g, String(parseInt(month)))
+			.replace(/\bD\b/g, String(parseInt(day)));
+	}
+
 	// Format date string according to daily notes format setting
 	private formatDateForDailyNote(dateStr: string): string {
-		const [year, month, day] = dateStr.split('-');
-		// Simple format replacement - supports common patterns
-		return this.settings.dailyNotesFormat
-			.replace('YYYY', year)
-			.replace('MM', month)
-			.replace('DD', day)
-			.replace('M', String(parseInt(month)))
-			.replace('D', String(parseInt(day)));
+		return this.formatDatePattern(this.settings.dailyNotesFormat, dateStr);
+	}
+
+	private getDailyNotePath(dateStr: string): string {
+		const dailyNoteFilename = this.formatDateForDailyNote(dateStr);
+		const dailyNoteFolder = this.settings.dailyNotesFolder
+			? this.formatDatePattern(this.settings.dailyNotesFolder, dateStr)
+			: '';
+		return dailyNoteFolder
+			? normalizePath(`${dailyNoteFolder}/${dailyNoteFilename}.md`)
+			: normalizePath(`${dailyNoteFilename}.md`);
+	}
+
+	private getDailyNoteLink(dateStr: string): string {
+		return `[[${this.getDailyNotePath(dateStr).replace(/\.md$/, '')}|${dateStr}]]`;
 	}
 
 	// Update daily notes with links to Omi conversations
@@ -1193,10 +1262,7 @@ export default class OmiConversationsPlugin extends Plugin {
 		}
 
 		for (const dateStr of dates) {
-			const dailyNoteFilename = this.formatDateForDailyNote(dateStr);
-			const dailyNotePath = this.settings.dailyNotesFolder
-				? normalizePath(`${this.settings.dailyNotesFolder}/${dailyNoteFilename}.md`)
-				: normalizePath(`${dailyNoteFilename}.md`);
+			const dailyNotePath = this.getDailyNotePath(dateStr);
 
 			const existingFile = this.app.vault.getFileByPath(dailyNotePath);
 			if (!existingFile) {
@@ -1314,19 +1380,23 @@ export default class OmiConversationsPlugin extends Plugin {
 		}
 		content.push('');
 
+		content.push('## Daily Note');
+		content.push(this.getDailyNoteLink(dateStr));
+		content.push('');
+
 		// Add links to sections
 		content.push('## Sections');
 		if (this.settings.includeOverview) {
-			content.push('- [[overview|Overview]]');
+			content.push(`- [[${folderPath}/overview|Overview]]`);
 		}
 		if (this.settings.includeActionItems) {
-			content.push('- [[action-items|Action Items]]');
+			content.push(`- [[${folderPath}/action-items|Action Items]]`);
 		}
 		if (this.settings.includeEvents) {
-			content.push('- [[events|Events]]');
+			content.push(`- [[${folderPath}/events|Events]]`);
 		}
 		if (this.settings.includeTranscript) {
-			content.push('- [[transcript|Transcript]]');
+			content.push(`- [[${folderPath}/transcript|Transcript]]`);
 		}
 		content.push('');
 
@@ -1339,18 +1409,18 @@ export default class OmiConversationsPlugin extends Plugin {
 			const headingId = `${time} - ${emoji} ${title}`;
 
 			// Build the links based on what's enabled
-			const links: string[] = [];
+			const links: string[] = [this.getConversationNoteLink(folderPath, conv)];
 			if (this.settings.includeOverview) {
-				links.push(`[[overview#${headingId}|Overview]]`);
+				links.push(`[[${folderPath}/overview#${headingId}|Overview]]`);
 			}
 			if (this.settings.includeActionItems) {
-				links.push(`[[action-items#${headingId}|Action Items]]`);
+				links.push(`[[${folderPath}/action-items#${headingId}|Action Items]]`);
 			}
 			if (this.settings.includeEvents) {
-				links.push(`[[events#${headingId}|Events]]`);
+				links.push(`[[${folderPath}/events#${headingId}|Events]]`);
 			}
 			if (this.settings.includeTranscript) {
-				links.push(`[[transcript#${headingId}|Transcript]]`);
+				links.push(`[[${folderPath}/transcript#${headingId}|Transcript]]`);
 			}
 
 			const linksStr = links.length > 0 ? ` - ${links.join(' | ')}` : '';
@@ -1382,7 +1452,7 @@ export default class OmiConversationsPlugin extends Plugin {
 			// Add transcript link on separate line if enabled
 			if (this.settings.includeTranscript) {
 				const headingId = `${time} - ${emoji} ${title}`;
-				content.push(`*([[transcript#${headingId}|Transcript]])*`);
+				content.push(`*([[${folderPath}/transcript#${headingId}|Transcript]])*`);
 			}
 
 			if (conv.structured?.overview) {
@@ -1414,7 +1484,7 @@ export default class OmiConversationsPlugin extends Plugin {
 				if (this.settings.includeOverview) {
 					// Link to overview section (must match heading format: #### HH:MM AM/PM - emoji title)
 					const headingId = `${time} - ${emoji} ${title}`;
-					context = `([[overview#${headingId}|Source]])`;
+					context = `([[${folderPath}/overview#${headingId}|Source]])`;
 				} else {
 					// Plain text in parentheses
 					context = `(${emoji} ${title} - ${time})`;
@@ -1452,7 +1522,7 @@ export default class OmiConversationsPlugin extends Plugin {
 				if (this.settings.includeOverview) {
 					// Link to overview section (must match heading format: #### HH:MM AM/PM - emoji title)
 					const headingId = `${time} - ${emoji} ${title}`;
-					context = `([[overview#${headingId}|Source]])`;
+					context = `([[${folderPath}/overview#${headingId}|Source]])`;
 				} else {
 					context = `(${emoji} ${title} - ${time})`;
 				}
@@ -1499,7 +1569,7 @@ export default class OmiConversationsPlugin extends Plugin {
 			// Add overview link on separate line if enabled
 			if (this.settings.includeOverview) {
 				const headingId = `${time} - ${emoji} ${title}`;
-				content.push(`*([[overview#${headingId}|Overview]])*`);
+				content.push(`*([[${folderPath}/overview#${headingId}|Overview]])*`);
 			}
 			content.push('');
 
@@ -1522,31 +1592,90 @@ export default class OmiConversationsPlugin extends Plugin {
 		await this.writeFile(filePath, content.join('\n'));
 	}
 
-	private formatConversationMarkdown(conversation: Conversation): string {
+	private async createConversationFiles(folderPath: string, dateStr: string, conversations: Conversation[]) {
+		if (conversations.length === 0) {
+			return;
+		}
+
+		const conversationFolderPath = this.getConversationFolderPath(folderPath);
+		await this.ensureFolderExists(conversationFolderPath);
+
+		for (const conversation of conversations) {
+			const filePath = this.getConversationNoteFilePath(folderPath, conversation);
+			const content = this.formatConversationMarkdown(conversation, dateStr, folderPath);
+			await this.writeFile(filePath, content);
+		}
+	}
+
+	private yamlString(value: string): string {
+		return JSON.stringify(value);
+	}
+
+	private formatConversationMarkdown(conversation: Conversation, dateStr: string, folderPath: string): string {
 		const content: string[] = [];
 
-		// Title with emoji
-		const emoji = conversation.structured?.emoji || '💬';
+		const emoji = conversation.structured?.emoji || getCategoryEmoji(conversation.structured?.category || 'other');
 		const title = conversation.structured?.title || 'Untitled Conversation';
-		content.push(`# ${emoji} ${title}`);
-		content.push('');
-
-		// Metadata line
 		const category = conversation.structured?.category || 'general';
 		const startTime = new Date(conversation.started_at);
 		const endTime = new Date(conversation.finished_at);
-		const timeStr = `${startTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })} - ${endTime.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`;
-		content.push(`**Category:** ${category} | **Time:** ${timeStr}`);
+		const durationMinutes = Math.max(1, Math.round((endTime.getTime() - startTime.getTime()) / 60000));
+		const timeRange = `${startTime.toLocaleString('en-US', {
+			month: 'short',
+			day: 'numeric',
+			year: 'numeric',
+			hour: 'numeric',
+			minute: '2-digit',
+			hour12: true
+		})} - ${endTime.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true })}`;
+		const dailyNoteLink = this.getDailyNoteLink(dateStr);
+		const dayIndexLink = `[[${folderPath}/${dateStr}|${dateStr} Omi index]]`;
+		const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+		const location = conversation.geolocation?.address;
+		const tags = Array.from(new Set(['omi/conversation', this.formatOmiTag(category)]));
+
+		content.push('---');
+		content.push('source: omi');
+		content.push(`omi_id: ${this.yamlString(conversation.id)}`);
+		content.push(`title: ${this.yamlString(title)}`);
+		content.push(`date: ${dateStr}`);
+		content.push(`daily_note: ${this.yamlString(dailyNoteLink)}`);
+		content.push(`day_index: ${this.yamlString(dayIndexLink)}`);
+		content.push(`started_at: ${this.yamlString(conversation.started_at)}`);
+		content.push(`finished_at: ${this.yamlString(conversation.finished_at)}`);
+		content.push(`created_at: ${this.yamlString(conversation.created_at)}`);
+		content.push(`timezone: ${this.yamlString(timezone)}`);
+		content.push(`category: ${this.yamlString(category)}`);
+		content.push(`duration_minutes: ${durationMinutes}`);
+		if (location) {
+			content.push(`location: ${this.yamlString(location)}`);
+		}
+		content.push('tags:');
+		for (const tag of tags) {
+			content.push(`  - ${tag}`);
+		}
+		content.push('---');
 		content.push('');
 
-		// Overview (toggleable)
+		content.push(`# ${emoji} ${title}`);
+		content.push('');
+
+		content.push(`- Daily note: ${dailyNoteLink}`);
+		content.push(`- Day index: ${dayIndexLink}`);
+		content.push(`- Time: ${timeRange}`);
+		content.push(`- Duration: ${durationMinutes} minutes`);
+		content.push(`- Category: ${category}`);
+		if (location) {
+			content.push(`- Location: ${location}`);
+		}
+		content.push('');
+
 		if (this.settings.includeOverview && conversation.structured?.overview) {
 			content.push('## Overview');
 			content.push(conversation.structured.overview);
 			content.push('');
 		}
 
-		// Action Items (toggleable)
 		if (this.settings.includeActionItems && conversation.structured?.action_items && conversation.structured.action_items.length > 0) {
 			content.push('## Action Items');
 			for (const item of conversation.structured.action_items) {
@@ -1556,12 +1685,11 @@ export default class OmiConversationsPlugin extends Plugin {
 			content.push('');
 		}
 
-		// Events (toggleable)
 		if (this.settings.includeEvents && conversation.structured?.events && conversation.structured.events.length > 0) {
 			content.push('## Events');
 			for (const event of conversation.structured.events) {
 				const eventDate = new Date(event.start);
-				const dateStr = eventDate.toLocaleString('en-US', {
+				const eventDateStr = eventDate.toLocaleString('en-US', {
 					month: 'short',
 					day: 'numeric',
 					year: 'numeric',
@@ -1569,7 +1697,7 @@ export default class OmiConversationsPlugin extends Plugin {
 					minute: '2-digit',
 					hour12: true
 				});
-				content.push(`- **${event.title}** - ${dateStr} (${event.duration} min)`);
+				content.push(`- ${event.title} - ${eventDateStr} (${event.duration} min)`);
 				if (event.description) {
 					content.push(`  ${event.description}`);
 				}
@@ -1577,7 +1705,6 @@ export default class OmiConversationsPlugin extends Plugin {
 			content.push('');
 		}
 
-		// Transcript (toggleable)
 		if (this.settings.includeTranscript && conversation.transcript_segments && conversation.transcript_segments.length > 0) {
 			content.push('## Transcript');
 			for (const segment of conversation.transcript_segments) {
@@ -1585,7 +1712,7 @@ export default class OmiConversationsPlugin extends Plugin {
 				const startMin = Math.floor(segment.start / 60);
 				const startSec = Math.floor(segment.start % 60);
 				const timestamp = `${startMin}:${startSec.toString().padStart(2, '0')}`;
-				content.push(`**${speaker}** (${timestamp}): ${segment.text}`);
+				content.push(`${speaker} (${timestamp}): ${segment.text}`);
 				content.push('');
 			}
 		}
