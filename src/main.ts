@@ -523,15 +523,33 @@ export default class OmiConversationsPlugin extends Plugin {
 				// and merge with new ones to create complete files
 				let allDateConversations = conversations;
 				if (!fullResync) {
-					const existingConversations = allConversations.filter(conv => {
-						const convDate = new Date(conv.created_at);
-						const convYear = convDate.getFullYear();
-						const convMonth = String(convDate.getMonth() + 1).padStart(2, '0');
-						const convDay = String(convDate.getDate()).padStart(2, '0');
-						return `${convYear}-${convMonth}-${convDay}` === dateStr;
-					});
-					allDateConversations = existingConversations;
+					try {
+						const fetchedDateConversations = await this.api.getConversationsForDateRange(
+							dateStr,
+							this.getNextDateString(dateStr)
+						);
+						apiCalls += Math.ceil(fetchedDateConversations.length / 100) || 1;
+						allDateConversations = fetchedDateConversations.filter(conv =>
+							this.getLocalDateString(conv.created_at) === dateStr
+						);
+					} catch (error) {
+						console.warn(`Could not refresh full conversation day ${dateStr}`, error);
+						const existingConversations = Object.values(this.settings.syncedConversations)
+							.filter(meta => meta.date === dateStr)
+							.map(meta => {
+								const existingConv = conversations.find(conv => conv.id === meta.id);
+								return existingConv || this.conversationFromMetadata(meta);
+							});
+						allDateConversations = [
+							...conversations,
+							...existingConversations.filter(existing => !conversations.find(conv => conv.id === existing.id))
+						];
+					}
+					if (allDateConversations.length === 0) {
+						allDateConversations = conversations;
+					}
 				}
+				allDateConversations = this.sortConversationsByStartDesc(allDateConversations);
 
 				// Get prev/next dates for navigation
 				const allDates = this.getAllSyncedDates();
@@ -690,11 +708,13 @@ export default class OmiConversationsPlugin extends Plugin {
 
 		try {
 			const folderPath = normalizePath(this.settings.folderPath);
+			const requestedEndDate = endDateStr || startDateStr;
+			const fetchEndDate = this.getNextDateString(requestedEndDate);
 
 			// Fetch conversations for the date range
 			const conversations = await this.api.getConversationsForDateRange(
 				startDateStr,
-				endDateStr,
+				fetchEndDate,
 				(step, progress) => this.updateSyncProgress('conversations', step, progress)
 			);
 
@@ -717,12 +737,34 @@ export default class OmiConversationsPlugin extends Plugin {
 			// Group conversations by local date
 			const conversationsByDate = new Map<string, Conversation[]>();
 			for (const conv of conversations) {
-				const localDate = new Date(conv.created_at);
-				const dateStr = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, '0')}-${String(localDate.getDate()).padStart(2, '0')}`;
+				const dateStr = this.getLocalDateString(conv.created_at);
+				if (dateStr < startDateStr || dateStr > requestedEndDate) {
+					continue;
+				}
 				if (!conversationsByDate.has(dateStr)) {
 					conversationsByDate.set(dateStr, []);
 				}
 				conversationsByDate.get(dateStr)!.push(conv);
+			}
+			if (conversationsByDate.size === 0) {
+				// Log empty resync to activity log
+				this.logSyncHistory({
+					type: 'conversations',
+					action: 'resync',
+					count: 0,
+					apiCalls: Math.ceil(conversations.length / 100) || 1
+				});
+				await this.saveSettings();
+				new Notice(`No conversations found for ${dateLabel}`);
+				this.clearSyncProgress();
+				return;
+			}
+
+			const targetConversations = Array.from(conversationsByDate.values()).flat();
+			for (const [id, meta] of Object.entries(this.settings.syncedConversations)) {
+				if (conversationsByDate.has(meta.date)) {
+					delete this.settings.syncedConversations[id];
+				}
 			}
 
 			const allWrittenDates: string[] = [];
@@ -734,6 +776,7 @@ export default class OmiConversationsPlugin extends Plugin {
 
 			// Write files for each date
 			for (const [dateStr, dateConversations] of conversationsByDate) {
+				const sortedDateConversations = this.sortConversationsByStartDesc(dateConversations);
 				processedDates++;
 				this.updateSyncProgress(
 					'conversations',
@@ -752,24 +795,24 @@ export default class OmiConversationsPlugin extends Plugin {
 				const nextDate = dateIndex < sortedDates.length - 1 ? sortedDates[dateIndex + 1] : null;
 
 				// Create files
-				await this.createIndexFile(dateFolderPath, dateStr, dateConversations, prevDate, nextDate);
+				await this.createIndexFile(dateFolderPath, dateStr, sortedDateConversations, prevDate, nextDate);
 				if (this.settings.includeOverview) {
-					await this.createOverviewFile(dateFolderPath, dateConversations);
+					await this.createOverviewFile(dateFolderPath, sortedDateConversations);
 				}
 				if (this.settings.includeActionItems) {
-					await this.createActionItemsFile(dateFolderPath, dateConversations);
+					await this.createActionItemsFile(dateFolderPath, sortedDateConversations);
 				}
 				if (this.settings.includeEvents) {
-					await this.createEventsFile(dateFolderPath, dateConversations);
+					await this.createEventsFile(dateFolderPath, sortedDateConversations);
 				}
 				if (this.settings.includeTranscript) {
-					await this.createTranscriptFile(dateFolderPath, dateConversations);
+					await this.createTranscriptFile(dateFolderPath, sortedDateConversations);
 				}
 
 				allWrittenDates.push(dateStr);
 
 				// Update metadata for conversations on this date
-				for (const conv of dateConversations) {
+				for (const conv of sortedDateConversations) {
 					const localDate = new Date(conv.created_at);
 					const time = localDate.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 
@@ -805,7 +848,7 @@ export default class OmiConversationsPlugin extends Plugin {
 
 			// Update navigation for adjacent days
 			this.updateSyncProgress('conversations', 'Updating navigation...', 90);
-			await this.updateAdjacentDayNavigation(folderPath, allWrittenDates, conversations);
+			await this.updateAdjacentDayNavigation(folderPath, allWrittenDates, targetConversations);
 
 			// Regenerate master index
 			this.updateSyncProgress('conversations', 'Updating index...', 95);
@@ -817,7 +860,7 @@ export default class OmiConversationsPlugin extends Plugin {
 			this.logSyncHistory({
 				type: 'conversations',
 				action: 'resync',
-				count: conversations.length,
+				count: targetConversations.length,
 				apiCalls: Math.ceil(conversations.length / 100) || 1
 			});
 
@@ -825,7 +868,7 @@ export default class OmiConversationsPlugin extends Plugin {
 
 			// Format result message
 			const daysText = totalDates === 1 ? '1 day' : `${totalDates} days`;
-			new Notice(`Resynced ${conversations.length} conversations across ${daysText} for ${dateLabel}`);
+			new Notice(`Resynced ${targetConversations.length} conversations across ${daysText} for ${dateLabel}`);
 
 		} catch (error) {
 			console.error('Error resyncing date range:', error);
@@ -861,6 +904,41 @@ export default class OmiConversationsPlugin extends Plugin {
 	private getDateFolderPath(basePath: string, dateStr: string): string {
 		const [year, month, day] = dateStr.split('-');
 		return `${basePath}/${year}/${month}/${day}`;
+	}
+
+	private getLocalDateString(timestamp: string): string {
+		const localDate = new Date(timestamp);
+		return `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, '0')}-${String(localDate.getDate()).padStart(2, '0')}`;
+	}
+
+	private getNextDateString(dateStr: string): string {
+		const date = new Date(`${dateStr}T00:00:00`);
+		date.setDate(date.getDate() + 1);
+		return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+	}
+
+	private sortConversationsByStartDesc(conversations: Conversation[]): Conversation[] {
+		return [...conversations].sort((a, b) =>
+			new Date(b.started_at || b.created_at).getTime() -
+			new Date(a.started_at || a.created_at).getTime()
+		);
+	}
+
+	private conversationFromMetadata(meta: SyncedConversationMeta): Conversation {
+		return {
+			id: meta.id,
+			created_at: meta.startedAt,
+			started_at: meta.startedAt,
+			finished_at: meta.finishedAt,
+			structured: {
+				title: meta.title,
+				emoji: meta.emoji,
+				category: meta.category,
+				overview: meta.overview || ''
+			},
+			transcript_segments: [],
+			geolocation: meta.geolocation
+		};
 	}
 
 	// Format a string as an Obsidian tag with omi/ prefix
@@ -1175,14 +1253,10 @@ export default class OmiConversationsPlugin extends Plugin {
 		for (const dateStr of adjacentDatesToUpdate) {
 			const dateFolderPath = this.getDateFolderPath(folderPath, dateStr);
 
-			// Get conversations for this date
-			const dateConversations = allConversations.filter(conv => {
-				const convDate = new Date(conv.created_at);
-				const convYear = convDate.getFullYear();
-				const convMonth = String(convDate.getMonth() + 1).padStart(2, '0');
-				const convDay = String(convDate.getDate()).padStart(2, '0');
-				return `${convYear}-${convMonth}-${convDay}` === dateStr;
-			});
+			// Get known conversations for this date from persisted sync metadata.
+			const dateConversations = Object.values(this.settings.syncedConversations)
+				.filter(meta => meta.date === dateStr)
+				.map(meta => this.conversationFromMetadata(meta));
 
 			if (dateConversations.length > 0) {
 				const idx = allDates.indexOf(dateStr);
